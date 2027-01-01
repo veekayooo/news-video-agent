@@ -1,5 +1,7 @@
+import io
 import os
 import json
+import time
 import asyncio
 import urllib.parse
 import requests
@@ -28,20 +30,24 @@ W, H = 1080, 1920
 VOICE = "en-US-ChristopherNeural"
 
 client = genai.Client(api_key=GEMINI_KEY)
-HEADERS = {"User-Agent": "NewsVideoAgent/1.0"}
+HEADERS = {"User-Agent": "NewsVideoAgent/1.0 (https://github.com/veekayooo/news-video-agent)"}
 
 def get_verified_news():
-    base_rss = "https://" + "https://google.com"
+    base_rss = "https://news.google.com/rss"
     if CUSTOM_TOPIC:
         query = urllib.parse.quote(CUSTOM_TOPIC)
         rss_url = f"{base_rss}/search?q={query}&hl=en-NG&gl=NG&ceid=NG:en"
     else:
         rss_url = f"{base_rss}?hl=en-NG&gl=NG&ceid=NG:en"
-    feed = feedparser.parse(rss_url)
+    res = requests.get(rss_url, headers=HEADERS, timeout=20)
+    res.raise_for_status()
+    feed = feedparser.parse(res.content)
     headlines = []
     for entry in feed.entries[:15]:
         source_name = entry.get("source", {}).get("title", "News")
         headlines.append(f"- {entry.title} ({source_name})")
+    if not headlines:
+        raise RuntimeError("No headlines fetched; stopping so no story gets invented.")
     return "\n".join(headlines)
 
 def generate_story_package(headlines):
@@ -94,6 +100,24 @@ async def make_voiceover(text, out_path):
     communicate = edge_tts.Communicate(text, VOICE, rate="+6%")
     await communicate.save(out_path)
 
+def save_image(url, path, timeout):
+    """Download url and save it as JPEG only if it really is an image."""
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=timeout)
+        res.raise_for_status()
+        Image.open(io.BytesIO(res.content)).convert("RGB").save(path, "JPEG", quality=92)
+        return True
+    except Exception as e:
+        print(f"Image failed ({url[:60]}...): {type(e).__name__}: {str(e)[:150]}")
+        return False
+
+def make_plain_background(path):
+    """Last resort: a dark gradient, so one bad download never kills the video."""
+    gradient = Image.linear_gradient("L").resize((W, H))
+    top = Image.new("RGB", (W, H), (12, 18, 38))
+    bottom = Image.new("RGB", (W, H), (90, 20, 35))
+    Image.composite(bottom, top, gradient).save(path, "JPEG", quality=92)
+
 def fetch_visual(query, caricature_prompt, index):
     img_path = f"scene_{index}.jpg"
     wiki_api = "https://" + "commons.wikimedia.org/w/api.php"
@@ -110,31 +134,33 @@ def fetch_visual(query, caricature_prompt, index):
     }
     try:
         res = requests.get(wiki_api, params=params, headers=HEADERS, timeout=15).json()
-        pages = res.get("query", {}).get("pages", {}).values()
-        for page in pages:
+        for page in res.get("query", {}).get("pages", {}).values():
             info = page.get("imageinfo", [{}])[0]
             thumb_url = info.get("thumburl") or info.get("url")
             if thumb_url and info.get("width", 0) >= 600:
-                img_bytes = requests.get(thumb_url, headers=HEADERS, timeout=25).content
-                with open(img_path, "wb") as f:
-                    f.write(img_bytes)
-                Image.open(img_path).verify()
-                return img_path
-    except Exception:
-        pass
+                if save_image(thumb_url, img_path, 25):
+                    return img_path
+    except Exception as e:
+        print(f"Wikimedia search failed: {e}")
+
     styled_prompt = (
         "Editorial political cartoon caricature illustration, bold ink lines, "
         "expressive exaggerated features, vibrant news magazine art style, "
         f"vertical 9:16 composition, no text: {caricature_prompt}"
     )
-    img_base = "https://" + "image.pollinations.ai/prompt/"
     img_url = (
-        f"{img_base}{urllib.parse.quote(styled_prompt)}"
+        "https://" + "image.pollinations.ai/prompt/"
+        f"{urllib.parse.quote(styled_prompt, safe='')}"
         f"?width=1080&height=1920&nologo=true&seed={index + 42}"
     )
-    img_data = requests.get(img_url, timeout=45).content
-    with open(img_path, "wb") as f:
-        f.write(img_data)
+    for attempt in range(3):
+        if save_image(img_url, img_path, 90):
+            return img_path
+        if attempt < 2:
+            time.sleep(16)
+
+    print(f"Scene {index}: using plain background")
+    make_plain_background(img_path)
     return img_path
 
 def create_thumbnail(bg_image_path, thumb_text, out_path="thumbnail.jpg"):
@@ -223,23 +249,30 @@ def build_video(story):
     final.write_videofile("final_news.mp4", fps=24, codec="libx264", audio_codec="aac", threads=4)
     create_thumbnail(first_thumb_source, story["thumbnail_text"], "thumbnail.jpg")
 
+def check_telegram(res):
+    # no raise_for_status(): its message would include the bot token
+    if not res.ok:
+        raise RuntimeError(f"Telegram error {res.status_code}: {res.text[:200]}")
+
 def send_to_telegram(story):
     tg_base = "https://" + f"api.telegram.org/bot{TG_TOKEN}"
-    caption = f"🎬 *{story['title']}*\n\n{story['hashtags']}"
+    caption = f"🎬 {story['title']}\n\n{story['hashtags']}"
     with open("thumbnail.jpg", "rb") as img:
-        requests.post(
+        res = requests.post(
             f"{tg_base}/sendPhoto",
-            data={"chat_id": TG_CHAT_ID, "caption": f"🖼 Thumbnail\n\n{caption}", "parse_mode": "Markdown"},
+            data={"chat_id": TG_CHAT_ID, "caption": f"🖼 Thumbnail\n\n{caption}"},
             files={"photo": img},
-            timeout=30,
-        )
-    with open("final_news.mp4", "rb") as vid:
-        requests.post(
-            f"{tg_base}/sendVideo",
-            data={"chat_id": TG_CHAT_ID, "caption": caption, "parse_mode": "Markdown", "supports_streaming": True},
-            files={"video": vid},
             timeout=60,
         )
+        check_telegram(res)
+    with open("final_news.mp4", "rb") as vid:
+        res = requests.post(
+            f"{tg_base}/sendVideo",
+            data={"chat_id": TG_CHAT_ID, "caption": caption, "supports_streaming": True},
+            files={"video": vid},
+            timeout=300,
+        )
+        check_telegram(res)
 
 if __name__ == "__main__":
     headlines = get_verified_news()
