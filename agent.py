@@ -24,11 +24,7 @@ CUSTOM_TOPIC = os.environ.get("CUSTOM_TOPIC", "").strip()
 W, H = 1080, 1920
 VOICE = "en-US-ChristopherNeural"
 
-if GEMINI_KEY.startswith("AQ."):
-    client = genai.Client(vertexai=True, api_key=GEMINI_KEY)
-else:
-    client = genai.Client(api_key=GEMINI_KEY)
-
+client = genai.Client(api_key=GEMINI_KEY)
 HEADERS = {"User-Agent": "NewsVideoAgent/1.0"}
 
 def get_verified_news():
