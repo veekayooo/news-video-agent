@@ -8,6 +8,9 @@ import edge_tts
 from google import genai
 from faster_whisper import WhisperModel
 from PIL import Image, ImageDraw, ImageFont
+
+Image.ANTIALIAS = Image.Resampling.LANCZOS
+
 from moviepy.editor import (
     ImageClip,
     AudioFileClip,
