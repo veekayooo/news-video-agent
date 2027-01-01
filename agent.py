@@ -1,0 +1,267 @@
+import os
+import json
+import asyncio
+import urllib.parse
+import requests
+import feedparser
+import edge_tts
+from google import genai
+from faster_whisper import WhisperModel
+from PIL import Image, ImageDraw, ImageFont
+from moviepy.editor import (
+    ImageClip,
+    AudioFileClip,
+    TextClip,
+    CompositeVideoClip,
+    concatenate_videoclips,
+)
+
+# --- CONFIGURATION ---
+GEMINI_KEY = os.environ["GEMINI_API_KEY"]
+TG_TOKEN = os.environ["TELEGRAM_TOKEN"]
+TG_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+CUSTOM_TOPIC = os.environ.get("CUSTOM_TOPIC", "").strip()
+
+W, H = 1080, 1920  # 9:16 Vertical (TikTok / Reels / YouTube Shorts)
+# Voice options: "en-US-ChristopherNeural" (US Storyteller), "en-NG-AbeoNeural" (Nigerian Male), "en-NG-EzinneNeural" (Nigerian Female)
+VOICE = "en-US-ChristopherNeural"
+
+client = genai.Client(api_key=GEMINI_KEY)
+HEADERS = {"User-Agent": "NewsVideoAgent/1.0 (https://github.com)"}
+
+# 1. FETCH & CROSS-CHECK BREAKING NEWS
+def get_verified_news():
+    if CUSTOM_TOPIC:
+        query = urllib.parse.quote(CUSTOM_TOPIC)
+        rss_url = f"https://google.com{query}&hl=en-NG&gl=NG&ceid=NG:en"
+    else:
+        rss_url = "https://google.com"
+
+    feed = feedparser.parse(rss_url)
+    headlines = []
+    for entry in feed.entries[:15]:
+        source_name = entry.get("source", {}).get("title", "News")
+        headlines.append(f"- {entry.title} ({source_name})")
+    return "\n".join(headlines)
+
+# 2. FACT-CHECK & WRITE STORYTELLER SCRIPT (JOHNNY HARRIS x TAYO AINA STYLE)
+def generate_story_package(headlines):
+    prompt = f"""
+You are an elite investigative visual storyteller blending Johnny Harris's curiosity-driven hooks with Tayo Aina's relatable, high-energy clarity.
+
+HEADLINES:
+{headlines}
+
+TASK:
+1. Pick the single most impactful breaking story from the list above. Cross-check details across multiple headlines so ONLY verified facts are used.
+2. Write a 45-to-55 second vertical video script (approx. 115-135 words).
+   - Start with a sharp 3-second hook that creates instant curiosity or urgency.
+   - Use short, punchy, spoken sentences. Explain WHY this matters to everyday people.
+   - End with a thought-provoking question to spark comments.
+3. Break the script into 5 to 7 visual scenes. For each scene, provide:
+   - "narration": exact spoken words for that segment
+   - "search_query": 2-3 simple keywords for real Wikimedia news/landmark/person photos (e.g., "Lagos skyline", "Central Bank of Nigeria", "crude oil refinery")
+   - "caricature_prompt": a vivid editorial cartoon / satirical caricature illustration prompt describing the scene if a real photo is unavailable.
+4. Generate a click-worthy title (max 60 chars), 4-to-5 word punchy thumbnail text, and 6 viral hashtags.
+
+Return ONLY valid JSON in this exact format:
+{{
+  "title": "...",
+  "thumbnail_text": "...",
+  "hashtags": "#news #breaking ...",
+  "scenes": [
+    {{
+      "narration": "...",
+      "search_query": "...",
+      "caricature_prompt": "..."
+    }}
+  ]
+}}
+"""
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+    return json.loads(response.text)
+
+# 3. GENERATE VOICEOVER
+async def make_voiceover(text, out_path):
+    communicate = edge_tts.Communicate(text, VOICE, rate="+6%")
+    await communicate.save(out_path)
+
+# 4. FETCH REAL WIKIMEDIA PHOTO OR FALLBACK TO AI CARICATURE
+def fetch_visual(query, caricature_prompt, index):
+    img_path = f"scene_{index}.jpg"
+    wiki_api = "https://wikimedia.org"
+    params = {
+        "action": "query",
+        "generator": "search",
+        "gsrsearch": f"filetype:bitmap {query}",
+        "gsrnamespace": 6,
+        "gsrlimit": 5,
+        "prop": "imageinfo",
+        "iiprop": "url|size",
+        "iiurlwidth": 1080,
+        "format": "json",
+    }
+    try:
+        res = requests.get(wiki_api, params=params, headers=HEADERS, timeout=15).json()
+        pages = res.get("query", {}).get("pages", {}).values()
+        for page in pages:
+            info = page.get("imageinfo", [{}])[0]
+            thumb_url = info.get("thumburl") or info.get("url")
+            if thumb_url and info.get("width", 0) >= 600:
+                img_bytes = requests.get(thumb_url, headers=HEADERS, timeout=25).content
+                with open(img_path, "wb") as f:
+                    f.write(img_bytes)
+                Image.open(img_path).verify()
+                return img_path
+    except Exception:
+        pass
+
+    styled_prompt = (
+        "Editorial political cartoon caricature illustration, bold ink lines, "
+        "expressive exaggerated features, vibrant news magazine art style, "
+        f"vertical 9:16 composition, no text: {caricature_prompt}"
+    )
+    img_url = (
+        f"https://pollinations.ai{urllib.parse.quote(styled_prompt)}"
+        f"?width=1080&height=1920&nologo=true&seed={index + 42}"
+    )
+    img_data = requests.get(img_url, timeout=45).content
+    with open(img_path, "wb") as f:
+        f.write(img_data)
+    return img_path
+
+# 5. CREATE HIGH-CONTRAST THUMBNAIL
+def create_thumbnail(bg_image_path, thumb_text, out_path="thumbnail.jpg"):
+    img = Image.open(bg_image_path).convert("RGB").resize((W, H))
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 115))
+    img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+    draw = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 110)
+    except Exception:
+        font = ImageFont.load_default()
+
+    words = thumb_text.upper().split()
+    lines, cur = [], ""
+    for w in words:
+        if len(cur + " " + w) <= 14:
+            cur = (cur + " " + w).strip()
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+
+    y = H // 2 - (len(lines) * 70)
+    for line in lines:
+        bbox = draw.textbbox((0, 0), line, font=font)
+        tw = bbox[2] - bbox[0]
+        x = (W - tw) // 2
+        draw.text((x + 6, y + 6), line, font=font, fill=(0, 0, 0))
+        draw.text((x, y), line, font=font, fill=(255, 220, 0))
+        y += 140
+    img.save(out_path, quality=92)
+
+# 6. EDIT VIDEO WITH MOTION GRAPHICS & WORD-SYNCED CAPTIONS
+def build_video(story):
+    full_narration = " ".join(s["narration"] for s in story["scenes"])
+    asyncio.run(make_voiceover(full_narration, "voice.mp3"))
+
+    audio = AudioFileClip("voice.mp3")
+    total_dur = audio.duration
+    char_total = sum(len(s["narration"]) for s in story["scenes"])
+
+    clips = []
+    first_thumb_source = None
+
+    for idx, scene in enumerate(story["scenes"]):
+        seg_dur = max(2.0, (len(scene["narration"]) / char_total) * total_dur)
+        path = fetch_visual(scene["search_query"], scene["caricature_prompt"], idx)
+
+        if first_thumb_source is None:
+            first_thumb_source = path
+
+        raw = Image.open(path).convert("RGB")
+        target_ratio = W / H
+        src_ratio = raw.width / raw.height
+        if src_ratio > target_ratio:
+            new_w = int(raw.height * target_ratio)
+            left = (raw.width - new_w) // 2
+            raw = raw.crop((left, 0, left + new_w, raw.height))
+        else:
+            new_h = int(raw.width / target_ratio)
+            top = (raw.height - new_h) // 2
+            raw = raw.crop((0, top, raw.width, top + new_h))
+        cropped_path = f"cropped_{idx}.jpg"
+        raw.resize((W, H)).save(cropped_path)
+
+        ic = (
+            ImageClip(cropped_path)
+            .set_duration(seg_dur)
+            .resize(lambda t: 1 + 0.08 * (t / seg_dur))
+            .set_position("center")
+        )
+        clips.append(ic)
+
+    base_video = concatenate_videoclips(clips, method="compose").set_duration(total_dur)
+
+    whisper = WhisperModel("tiny", device="cpu", compute_type="int8")
+    segments, _ = whisper.transcribe("voice.mp3", word_timestamps=True)
+    caption_clips = []
+    for seg in segments:
+        for word in seg.words:
+            txt = (
+                TextClip(
+                    word.word.strip().upper(),
+                    fontsize=88,
+                    color="yellow",
+                    font="DejaVu-Sans-Bold",
+                    stroke_color="black",
+                    stroke_width=5,
+                )
+                .set_position(("center", H * 0.72))
+                .set_start(word.start)
+                .set_duration(max(0.15, word.end - word.start))
+            )
+            caption_clips.append(txt)
+
+    final = CompositeVideoClip([base_video] + caption_clips).set_audio(audio)
+    final.write_videofile("final_news.mp4", fps=24, codec="libx264", audio_codec="aac", threads=4)
+    create_thumbnail(first_thumb_source, story["thumbnail_text"], "thumbnail.jpg")
+
+# 7. DELIVER TO IPHONE VIA TELEGRAM
+def send_to_telegram(story):
+    caption = f"🎬 *{story['title']}*\n\n{story['hashtags']}"
+    with open("thumbnail.jpg", "rb") as img:
+        requests.post(
+            f"https://telegram.org{TG_TOKEN}/sendPhoto",
+            data={
+                "chat_id": TG_CHAT_ID,
+                "caption": f"🖼 Thumbnail\n\n{caption}",
+                "parse_mode": "Markdown",
+            },
+            files={"photo": img},
+            timeout=30,
+        )
+    with open("final_news.mp4", "rb") as vid:
+        requests.post(
+            f"https://telegram.org{TG_TOKEN}/sendVideo",
+            data={
+                "chat_id": TG_CHAT_ID,
+                "caption": caption,
+                "parse_mode": "Markdown",
+                "supports_streaming": True,
+            },
+            files={"video": vid},
+            timeout=60,
+        )
+
+if __name__ == "__main__":
+    headlines = get_verified_news()
+    story = generate_story_package(headlines)
+    build_video(story)
+    send_to_telegram(story)
