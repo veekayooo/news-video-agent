@@ -1,0 +1,8 @@
+feedparser
+google-genai
+edge-tts
+requests
+Pillow
+moviepy==1.0.3
+faster-whisper
+numpy<2.0.0
