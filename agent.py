@@ -16,14 +16,12 @@ from moviepy.editor import (
     concatenate_videoclips,
 )
 
-# --- CONFIGURATION ---
 GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
 TG_TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
 TG_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 CUSTOM_TOPIC = os.environ.get("CUSTOM_TOPIC", "").strip()
 
-W, H = 1080, 1920  # 9:16 Vertical (TikTok / Reels / YouTube Shorts)
-# Voice options: "en-US-ChristopherNeural" (US Storyteller), "en-NG-AbeoNeural" (Nigerian Male), "en-NG-EzinneNeural" (Nigerian Female)
+W, H = 1080, 1920
 VOICE = "en-US-ChristopherNeural"
 
 if GEMINI_KEY.startswith("AQ."):
@@ -31,9 +29,8 @@ if GEMINI_KEY.startswith("AQ."):
 else:
     client = genai.Client(api_key=GEMINI_KEY)
 
-HEADERS = {"User-Agent": "NewsVideoAgent/1.0 (https://github.com)"}
+HEADERS = {"User-Agent": "NewsVideoAgent/1.0"}
 
-# 1. FETCH & CROSS-CHECK BREAKING NEWS
 def get_verified_news():
     base_rss = "https://" + "https://google.com"
     if CUSTOM_TOPIC:
@@ -41,7 +38,6 @@ def get_verified_news():
         rss_url = f"{base_rss}/search?q={query}&hl=en-NG&gl=NG&ceid=NG:en"
     else:
         rss_url = f"{base_rss}?hl=en-NG&gl=NG&ceid=NG:en"
-
     feed = feedparser.parse(rss_url)
     headlines = []
     for entry in feed.entries[:15]:
@@ -49,7 +45,6 @@ def get_verified_news():
         headlines.append(f"- {entry.title} ({source_name})")
     return "\n".join(headlines)
 
-# 2. FACT-CHECK & WRITE STORYTELLER SCRIPT (JOHNNY HARRIS x TAYO AINA STYLE)
 def generate_story_package(headlines):
     prompt = f"""
 You are an elite investigative visual storyteller blending Johnny Harris's curiosity-driven hooks with Tayo Aina's relatable, high-energy clarity.
@@ -96,12 +91,10 @@ Return ONLY valid JSON in this exact format:
             last_err = e
     raise last_err
 
-# 3. GENERATE VOICEOVER
 async def make_voiceover(text, out_path):
     communicate = edge_tts.Communicate(text, VOICE, rate="+6%")
     await communicate.save(out_path)
 
-# 4. FETCH REAL WIKIMEDIA PHOTO OR FALLBACK TO AI CARICATURE
 def fetch_visual(query, caricature_prompt, index):
     img_path = f"scene_{index}.jpg"
     wiki_api = "https://" + "commons.wikimedia.org/w/api.php"
@@ -130,7 +123,6 @@ def fetch_visual(query, caricature_prompt, index):
                 return img_path
     except Exception:
         pass
-
     styled_prompt = (
         "Editorial political cartoon caricature illustration, bold ink lines, "
         "expressive exaggerated features, vibrant news magazine art style, "
@@ -146,7 +138,6 @@ def fetch_visual(query, caricature_prompt, index):
         f.write(img_data)
     return img_path
 
-# 5. CREATE HIGH-CONTRAST THUMBNAIL
 def create_thumbnail(bg_image_path, thumb_text, out_path="thumbnail.jpg"):
     img = Image.open(bg_image_path).convert("RGB").resize((W, H))
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 115))
@@ -156,7 +147,6 @@ def create_thumbnail(bg_image_path, thumb_text, out_path="thumbnail.jpg"):
         font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 110)
     except Exception:
         font = ImageFont.load_default()
-
     words = thumb_text.upper().split()
     lines, cur = [], ""
     for w in words:
@@ -167,7 +157,6 @@ def create_thumbnail(bg_image_path, thumb_text, out_path="thumbnail.jpg"):
             cur = w
     if cur:
         lines.append(cur)
-
     y = H // 2 - (len(lines) * 70)
     for line in lines:
         bbox = draw.textbbox((0, 0), line, font=font)
@@ -178,25 +167,19 @@ def create_thumbnail(bg_image_path, thumb_text, out_path="thumbnail.jpg"):
         y += 140
     img.save(out_path, quality=92)
 
-# 6. EDIT VIDEO WITH MOTION GRAPHICS & WORD-SYNCED CAPTIONS
 def build_video(story):
     full_narration = " ".join(s["narration"] for s in story["scenes"])
     asyncio.run(make_voiceover(full_narration, "voice.mp3"))
-
     audio = AudioFileClip("voice.mp3")
     total_dur = audio.duration
     char_total = sum(len(s["narration"]) for s in story["scenes"])
-
     clips = []
     first_thumb_source = None
-
     for idx, scene in enumerate(story["scenes"]):
         seg_dur = max(2.0, (len(scene["narration"]) / char_total) * total_dur)
         path = fetch_visual(scene["search_query"], scene["caricature_prompt"], idx)
-
         if first_thumb_source is None:
             first_thumb_source = path
-
         raw = Image.open(path).convert("RGB")
         target_ratio = W / H
         src_ratio = raw.width / raw.height
@@ -210,7 +193,6 @@ def build_video(story):
             raw = raw.crop((0, top, raw.width, top + new_h))
         cropped_path = f"cropped_{idx}.jpg"
         raw.resize((W, H)).save(cropped_path)
-
         ic = (
             ImageClip(cropped_path)
             .set_duration(seg_dur)
@@ -218,9 +200,7 @@ def build_video(story):
             .set_position("center")
         )
         clips.append(ic)
-
     base_video = concatenate_videoclips(clips, method="compose").set_duration(total_dur)
-
     whisper = WhisperModel("tiny", device="cpu", compute_type="int8")
     segments, _ = whisper.transcribe("voice.mp3", word_timestamps=True)
     caption_clips = []
@@ -240,29 +220,30 @@ def build_video(story):
                 .set_duration(max(0.15, word.end - word.start))
             )
             caption_clips.append(txt)
-
     final = CompositeVideoClip([base_video] + caption_clips).set_audio(audio)
     final.write_videofile("final_news.mp4", fps=24, codec="libx264", audio_codec="aac", threads=4)
     create_thumbnail(first_thumb_source, story["thumbnail_text"], "thumbnail.jpg")
 
-# 7. DELIVER TO IPHONE VIA TELEGRAM
 def send_to_telegram(story):
     tg_base = "https://" + f"api.telegram.org/bot{TG_TOKEN}"
     caption = f"🎬 *{story['title']}*\n\n{story['hashtags']}"
     with open("thumbnail.jpg", "rb") as img:
         requests.post(
             f"{tg_base}/sendPhoto",
-            data={
-                "chat_id": TG_CHAT_ID,
-                "caption": f"🖼 Thumbnail\n\n{caption}",
-                "parse_mode": "Markdown",
-            },
+            data={"chat_id": TG_CHAT_ID, "caption": f"🖼 Thumbnail\n\n{caption}", "parse_mode": "Markdown"},
             files={"photo": img},
             timeout=30,
         )
     with open("final_news.mp4", "rb") as vid:
         requests.post(
             f"{tg_base}/sendVideo",
-            data={
-                "chat_id": TG_CHAT_ID,
-                "caption": caption,
+            data={"chat_id": TG_CHAT_ID, "caption": caption, "parse_mode": "Markdown", "supports_streaming": True},
+            files={"video": vid},
+            timeout=60,
+        )
+
+if __name__ == "__main__":
+    headlines = get_verified_news()
+    story = generate_story_package(headlines)
+    build_video(story)
+    send_to_telegram(story)
