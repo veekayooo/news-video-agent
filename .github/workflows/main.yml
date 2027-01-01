@@ -1,14 +1,13 @@
-name: 24/7 News Video Agent
+name: News Video Agent
 
 on:
   schedule:
-    - cron: '0 */3 * * *'
+    - cron: 0 */3 * * *
   workflow_dispatch:
     inputs:
       topic:
-        description: 'Optional breaking news topic (leave blank for auto top news)'
+        description: Optional breaking news topic
         required: false
-        default: ''
 
 jobs:
   produce-news-video:
@@ -17,7 +16,7 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg & ImageMagick
+      - name: Install FFmpeg and ImageMagick
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg imagemagick fonts-dejavu-core
@@ -26,7 +25,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: 3.11
 
       - name: Install Python packages
         run: pip install -r requirements.txt
