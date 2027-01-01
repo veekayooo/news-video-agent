@@ -17,25 +17,30 @@ from moviepy.editor import (
 )
 
 # --- CONFIGURATION ---
-GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-TG_TOKEN = os.environ["TELEGRAM_TOKEN"]
-TG_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
+TG_TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
+TG_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 CUSTOM_TOPIC = os.environ.get("CUSTOM_TOPIC", "").strip()
 
 W, H = 1080, 1920  # 9:16 Vertical (TikTok / Reels / YouTube Shorts)
 # Voice options: "en-US-ChristopherNeural" (US Storyteller), "en-NG-AbeoNeural" (Nigerian Male), "en-NG-EzinneNeural" (Nigerian Female)
 VOICE = "en-US-ChristopherNeural"
 
-client = genai.Client(api_key=GEMINI_KEY)
+if GEMINI_KEY.startswith("AQ."):
+    client = genai.Client(vertexai=True, api_key=GEMINI_KEY)
+else:
+    client = genai.Client(api_key=GEMINI_KEY)
+
 HEADERS = {"User-Agent": "NewsVideoAgent/1.0 (https://github.com)"}
 
 # 1. FETCH & CROSS-CHECK BREAKING NEWS
 def get_verified_news():
+    base_rss = "https://" + "https://google.com"
     if CUSTOM_TOPIC:
         query = urllib.parse.quote(CUSTOM_TOPIC)
-        rss_url = f"https://google.com{query}&hl=en-NG&gl=NG&ceid=NG:en"
+        rss_url = f"{base_rss}/search?q={query}&hl=en-NG&gl=NG&ceid=NG:en"
     else:
-        rss_url = "https://google.com"
+        rss_url = f"{base_rss}?hl=en-NG&gl=NG&ceid=NG:en"
 
     feed = feedparser.parse(rss_url)
     headlines = []
@@ -78,12 +83,18 @@ Return ONLY valid JSON in this exact format:
   ]
 }}
 """
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
-    return json.loads(response.text)
+    last_err = None
+    for model_name in ["gemini-3.5-flash-lite", "gemini-helium", "gemini-3.8-flash"]:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config={"response_mime_type": "application/json"},
+            )
+            return json.loads(response.text)
+        except Exception as e:
+            last_err = e
+    raise last_err
 
 # 3. GENERATE VOICEOVER
 async def make_voiceover(text, out_path):
@@ -93,7 +104,7 @@ async def make_voiceover(text, out_path):
 # 4. FETCH REAL WIKIMEDIA PHOTO OR FALLBACK TO AI CARICATURE
 def fetch_visual(query, caricature_prompt, index):
     img_path = f"scene_{index}.jpg"
-    wiki_api = "https://wikimedia.org"
+    wiki_api = "https://" + "commons.wikimedia.org/w/api.php"
     params = {
         "action": "query",
         "generator": "search",
@@ -125,8 +136,9 @@ def fetch_visual(query, caricature_prompt, index):
         "expressive exaggerated features, vibrant news magazine art style, "
         f"vertical 9:16 composition, no text: {caricature_prompt}"
     )
+    img_base = "https://" + "image.pollinations.ai/prompt/"
     img_url = (
-        f"https://pollinations.ai{urllib.parse.quote(styled_prompt)}"
+        f"{img_base}{urllib.parse.quote(styled_prompt)}"
         f"?width=1080&height=1920&nologo=true&seed={index + 42}"
     )
     img_data = requests.get(img_url, timeout=45).content
@@ -235,10 +247,11 @@ def build_video(story):
 
 # 7. DELIVER TO IPHONE VIA TELEGRAM
 def send_to_telegram(story):
+    tg_base = "https://" + f"api.telegram.org/bot{TG_TOKEN}"
     caption = f"🎬 *{story['title']}*\n\n{story['hashtags']}"
     with open("thumbnail.jpg", "rb") as img:
         requests.post(
-            f"https://telegram.org{TG_TOKEN}/sendPhoto",
+            f"{tg_base}/sendPhoto",
             data={
                 "chat_id": TG_CHAT_ID,
                 "caption": f"🖼 Thumbnail\n\n{caption}",
@@ -249,19 +262,7 @@ def send_to_telegram(story):
         )
     with open("final_news.mp4", "rb") as vid:
         requests.post(
-            f"https://telegram.org{TG_TOKEN}/sendVideo",
+            f"{tg_base}/sendVideo",
             data={
                 "chat_id": TG_CHAT_ID,
                 "caption": caption,
-                "parse_mode": "Markdown",
-                "supports_streaming": True,
-            },
-            files={"video": vid},
-            timeout=60,
-        )
-
-if __name__ == "__main__":
-    headlines = get_verified_news()
-    story = generate_story_package(headlines)
-    build_video(story)
-    send_to_telegram(story)
