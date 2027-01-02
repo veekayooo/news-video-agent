@@ -139,11 +139,7 @@ def card_frame(sc, u, dur):
         for y in range(0, H, 120): d.line((0, y, W, y), fill=(18, 24, 38), width=2)
     if sc["type"] == "number":
         value = sc["number"]
-        plain = value.replace(",", "")
-        if plain.isdigit() and not (len(plain) == 4 and plain[:2] in ("19", "20")):
-            shown = f"{int(int(plain) * ease(u/1.6)):,}"
-        else:
-            shown = value
+        shown = value
         fit_text(d, 640, sc["headline"].upper(), 66, WHITE)
         fit_text(d, 900, shown, 300, AMBER)
         fit_text(d, 1120, sc["unit"].upper(), 64, WHITE)
@@ -184,6 +180,7 @@ def backdrop(sc, u):
 
 SR = 24000
 VOICE_USED = []
+VOICE_ERRORS = []
 
 def gemini_voice(text):
     from google import genai
@@ -199,11 +196,14 @@ def gemini_voice(text):
             if raw[:4] == b"RIFF":
                 raw = raw[44:]
             audio = np.frombuffer(raw[:len(raw)//2*2], np.int16).astype(np.float32) / 32768
-            if len(audio) > SR * 5:
+            if len(audio) <= SR * 5:
+                VOICE_ERRORS.append(f"{model}: audio too short")
+            else:
                 VOICE_USED.append(model)
                 return audio
         except Exception as e:
             print(f"{model} failed: {str(e)[:150]}")
+            VOICE_ERRORS.append(f"{model}: {str(e)[:180]}")
     return None
 
 def synth(scenes):
@@ -271,7 +271,12 @@ def render(scenes, out="final_news.mp4"):
             draw = illustrated
         else:
             draw = map_frame if sc["type"] == "map" else card_frame
-        a = np.asarray(draw(sc, u, sc["dur"]), np.float32) * vignette + np.roll(grain, n*131, 0)
+        view, vu, vdur = sc, u, sc["dur"]
+        if draw is illustrated and sc.get("shots"):
+            vdur = sc["dur"] / len(sc["shots"])
+            k = min(int(u / vdur), len(sc["shots"]) - 1)
+            view, vu = dict(sc, image=sc["shots"][k], index=sc["index"] + k), u - k * vdur
+        a = np.asarray(draw(view, vu, vdur), np.float32) * vignette + np.roll(grain, n*131, 0)
         im = Image.fromarray(np.clip(a * min(1, .25 + u*5), 0, 255).astype(np.uint8))
         captions(ImageDraw.Draw(im), sc, u)
         proc.stdin.write(im.tobytes())
