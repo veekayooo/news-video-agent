@@ -1,7 +1,7 @@
 """Dark, cinematic documentary renderer: maps, moving photos, number cards, titles."""
 import json, math, subprocess
 import numpy as np, soundfile as sf
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from kokoro_onnx import Kokoro
 
 W, H, FPS = 1080, 1920, 24
@@ -100,9 +100,12 @@ def map_frame(sc, u, dur):
     return im
 
 def card_frame(sc, u, dur):
-    im = Image.new("RGB", (W, H), BG); d = ImageDraw.Draw(im)
-    for x in range(-int(u*30) % 120, W, 120): d.line((x, 0, x, H), fill=(18, 24, 38), width=2)
-    for y in range(0, H, 120): d.line((0, y, W, y), fill=(18, 24, 38), width=2)
+    if "image" in sc:
+        im = backdrop(sc, u); d = ImageDraw.Draw(im)
+    else:
+        im = Image.new("RGB", (W, H), BG); d = ImageDraw.Draw(im)
+        for x in range(-int(u*30) % 120, W, 120): d.line((x, 0, x, H), fill=(18, 24, 38), width=2)
+        for y in range(0, H, 120): d.line((0, y, W, y), fill=(18, 24, 38), width=2)
     if sc["type"] == "number":
         value = sc["number"]
         plain = value.replace(",", "")
@@ -118,6 +121,35 @@ def card_frame(sc, u, dur):
         title(d, sc["headline"], sc["highlight"], 650, u)
         d.rectangle((80, 1260, 80 + 920*ease(u/dur*1.5), 1270), fill=RED)
     return im
+
+def collage(sc, u):
+    """Vox-style cut-out: taped print sliding over a blurred copy, highlighter headline."""
+    if "blur" not in sc:
+        sc["blur"] = ImageEnhance.Brightness(sc["image"].filter(ImageFilter.GaussianBlur(18))).enhance(.45)
+        card = Image.new("RGBA", (900, 1000), (238, 232, 218, 255))
+        card.paste(ImageOps.fit(sc["raw"], (840, 860)), (30, 30))
+        ImageDraw.Draw(card).rectangle((340, 0, 560, 55), fill=(255, 214, 90, 210))
+        sc["card"] = card.rotate(4 if sc["index"] % 4 else -4, expand=True, resample=Image.Resampling.BICUBIC)
+    im = sc["blur"].copy()
+    card, g = sc["card"], ease(u * 1.6)
+    k = .96 + .06 * ease(u / sc["dur"])
+    card = card.resize((int(card.width*k), int(card.height*k)), Image.Resampling.BILINEAR)
+    im.paste(card, (int((W-card.width)/2 + (1-g)*W), 250), card)
+    d = ImageDraw.Draw(im)
+    for i, line in enumerate(wrap(sc["headline"].upper(), 76)[:3]):
+        y = 1370 + i*105
+        a = ease((u - .5 - i*.25) * 2)
+        if a > 0:
+            d.rectangle((70, y-48, 70 + (F(76).getlength(line)+40)*a, y+48), fill=AMBER)
+            d.text((90, y), line, font=F(76), fill=(15, 15, 15), anchor="lm")
+    if sc["ai"]: d.text((W-40, 60), "AI ILLUSTRATION", font=F(32), fill=WHITE, anchor="ra", stroke_width=3, stroke_fill="black")
+    return im
+
+def backdrop(sc, u):
+    """Slowly moving, darkened picture behind title and number cards."""
+    k = 1 + .12 * u / sc["dur"]
+    im = sc["image"].resize((W, H), Image.Resampling.BILINEAR, box=((W-W/k)/2, (H-H/k)/2, (W+W/k)/2, (H+H/k)/2))
+    return ImageEnhance.Brightness(im).enhance(.5)
 
 def synth(scenes):
     kokoro = Kokoro("assets/kokoro.onnx", "assets/voices.bin")
@@ -170,6 +202,8 @@ def render(scenes, out="final_news.mp4"):
         while i < len(scenes) - 1 and t >= scenes[i]["start"] + scenes[i]["dur"]: i += 1
         sc = scenes[i]; u = t - sc["start"]
         draw = {"photo": photo_frame, "map": map_frame}.get(sc["type"], card_frame)
+        if sc["type"] == "photo" and sc["index"] % 2 == 0:
+            draw = lambda sc, u, dur: collage(sc, u)
         a = np.asarray(draw(sc, u, sc["dur"]), np.float32) * vignette + np.roll(grain, n*131, 0)
         im = Image.fromarray(np.clip(a * min(1, .25 + u*5), 0, 255).astype(np.uint8))
         captions(ImageDraw.Draw(im), sc, u)
