@@ -73,7 +73,7 @@ TASK:
    - "number": only for a figure written in the headlines; "number" is the digits as written, "unit" says what it counts
    - "photo": people, buildings, objects, events
    Use at least two photo scenes, and a map whenever a place is named.
-4. Every scene needs "narration", "headline" (max 6 words), "highlight" (one word from the headline), "search_query" (2-3 words for Wikimedia Commons) and "image_prompt" (a moody cinematic illustration with no real, identifiable people and no text).
+4. Every scene needs "narration", "headline" (max 6 words), "highlight" (one word from the headline), "search_query" (2-3 words for Wikimedia Commons) and "image_prompt" (a simple cartoon scene showing the idea with generic characters doing something, never a real or named person, no text).
 5. Add "title" (max 60 chars), "thumbnail_text" (4-5 words) and 6 "hashtags".
 
 Return ONLY JSON: {{"title": "...", "thumbnail_text": "...", "hashtags": "...", "scenes": [{{"type": "...", "narration": "...", "headline": "...", "highlight": "...", "places": [], "number": "", "unit": "", "search_query": "...", "image_prompt": "..."}}]}}
@@ -178,7 +178,7 @@ def ai_image(prompt, path):
         res = requests.post(
             "https://" + f"api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/black-forest-labs/flux-1-schnell",
             headers={"Authorization": f"Bearer {token}"},
-            json={"prompt": f"dark cinematic documentary illustration, dramatic light, no text: {prompt}"[:900], "steps": 4},
+            json={"prompt": f"flat 2D cartoon illustration, simple rounded characters with dot eyes, thick clean lines, dark charcoal grey room and clothes, one warm yellow lamp light and yellow accents, cinematic, vertical composition, no text, no real people: {prompt}"[:900], "steps": 4},
             timeout=90,
         )
         res.raise_for_status()
@@ -215,12 +215,12 @@ def add_visual(sc):
     queries = list(dict.fromkeys([sc["search_query"], " ".join(words[:2]), words[0] if words else "Nigeria"]))
     sc["ai"] = False
     source = None
-    if any(wikimedia_photo(q, path) for q in queries):
+    if ai_image(sc["image_prompt"], path):
+        source, sc["ai"] = "AI", True
+    elif any(wikimedia_photo(q, path) for q in queries):
         source = "Wikimedia"
     elif any(openverse_photo(q, path) for q in queries):
         source = "Openverse"
-    elif ai_image(sc["image_prompt"], path):
-        source, sc["ai"] = "AI", True
     elif good_images:
         previous = good_images[-1]
         path, source = previous, "reused"
@@ -313,7 +313,7 @@ def main():
     build_video(story)
     send_to_telegram(story)
     try:
-        send_message("Scene report:\n" + "\n".join(REPORT[-25:]))
+        send_message(f"Voice: {', '.join(render.VOICE_USED)}\nScene report:\n" + "\n".join(REPORT[-25:]))
     except Exception as e:
         print(f"Could not send report: {type(e).__name__}")
     history = load_history()
