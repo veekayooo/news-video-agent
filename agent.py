@@ -1,4 +1,7 @@
 import base64
+import calendar
+import calendar
+from concurrent.futures import ThreadPoolExecutor
 import io
 import os
 import json
@@ -28,22 +31,115 @@ VOICE = "en-US-ChristopherNeural"
 client = genai.Client(api_key=GEMINI_KEY)
 HEADERS = {"User-Agent": "NewsVideoAgent/1.0 (https://github.com/veekayooo/news-video-agent)"}
 
-def get_verified_news():
-    base_rss = "https://news.google.com/rss"
-    if CUSTOM_TOPIC:
-        query = urllib.parse.quote(CUSTOM_TOPIC)
-        rss_url = f"{base_rss}/search?q={query}&hl=en-NG&gl=NG&ceid=NG:en"
-    else:
-        rss_url = f"{base_rss}?hl=en-NG&gl=NG&ceid=NG:en"
-    res = requests.get(rss_url, headers=HEADERS, timeout=20)
+FEEDS = {
+    "Premium Times": "https://www.premiumtimesng.com/feed",
+    "Punch": "https://punchng.com/feed/",
+    "Vanguard": "https://www.vanguardngr.com/feed/",
+    "Guardian Nigeria": "https://guardian.ng/feed/",
+    "The Nation": "https://thenationonlineng.net/feed/",
+    "Daily Trust": "https://dailytrust.com/feed/",
+    "Channels TV": "https://www.channelstv.com/feed/",
+    "TheCable": "https://www.thecable.ng/feed",
+    "Daily Post": "https://dailypost.ng/feed/",
+    "Leadership": "https://leadership.ng/feed/",
+    "BusinessDay": "https://businessday.ng/feed/",
+    "Sahara Reporters": "https://saharareporters.com/articles/rss-feed",
+    "BBC Africa": "https://feeds.bbci.co.uk/news/world/africa/rss.xml",
+    "BBC World": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "Al Jazeera": "https://www.aljazeera.com/xml/rss/all.xml",
+    "France 24 Africa": "https://www.france24.com/en/africa/rss",
+    "AllAfrica": "https://allafrica.com/tools/headlines/rdf/nigeria/headlines.rdf",
+}
+
+def read_feed(item):
+    name, url = item
+    for attempt in range(2):
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=20)
+            res.raise_for_status()
+            titles = []
+            for entry in feedparser.parse(res.content).entries:
+                stamp = entry.get("published_parsed") or entry.get("updated_parsed")
+                if stamp and time.time() - calendar.timegm(stamp) > 48 * 3600:
+                    continue  # old news
+                title = entry.get("title", "").strip()
+                if title:
+                    source = entry.get("source", {}).get("title") or name
+                    titles.append((title, source))
+            return name, titles
+        except Exception as e:
+            print(f"{name} failed: {str(e)[:120]}")
+            time.sleep(3)
+    return name, []
+
+FEEDS = {
+    "Premium Times": "https://www.premiumtimesng.com/feed",
+    "Punch": "https://punchng.com/feed/",
+    "Vanguard": "https://www.vanguardngr.com/feed/",
+    "The Guardian Nigeria": "https://guardian.ng/feed/",
+    "Daily Trust": "https://dailytrust.com/feed/",
+    "TheCable": "https://www.thecable.ng/feed",
+    "Channels TV": "https://www.channelstv.com/feed/",
+    "The Nation": "https://thenationonlineng.net/feed/",
+    "BusinessDay": "https://businessday.ng/feed/",
+    "Sahara Reporters": "https://saharareporters.com/rss.xml",
+    "BBC Africa": "https://feeds.bbci.co.uk/news/world/africa/rss.xml",
+    "BBC World": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "Al Jazeera": "https://www.aljazeera.com/xml/rss/all.xml",
+}
+SOURCE_REPORT = []
+
+def recent_entries(url):
+    """Entries dated within the last 24 hours. Undated ones are dropped."""
+    res = requests.get(url, headers=HEADERS, timeout=15)
     res.raise_for_status()
-    feed = feedparser.parse(res.content)
-    headlines = []
-    for entry in feed.entries[:15]:
-        source_name = entry.get("source", {}).get("title", "News")
-        headlines.append(f"- {entry.title} ({source_name})")
+    now = time.time()
+    fresh = []
+    for entry in feedparser.parse(res.content).entries:
+        stamp = entry.get("published_parsed") or entry.get("updated_parsed")
+        if stamp and -3600 <= now - calendar.timegm(stamp) <= 86400:
+            fresh.append(entry)
+    return fresh
+
+def get_verified_news():
+    region = "hl=en-NG&gl=NG&ceid=NG:en"
+    google = "https://news.google.com/rss"
+    if CUSTOM_TOPIC:
+        query = urllib.parse.quote(CUSTOM_TOPIC + " when:1d")
+        sources = {"Google News": f"{google}/search?q={query}&{region}"}
+    else:
+        sources = {"Google News": f"{google}?{region}"}
+    sources.update(FEEDS)
+    topic = CUSTOM_TOPIC.lower().split()
+    seen, batches = set(), []
+    for name, url in sources.items():
+        entries = None
+        for attempt in range(2):
+            try:
+                entries = recent_entries(url)
+                break
+            except Exception as e:
+                print(f"{name} failed: {str(e)[:120]}")
+                time.sleep(3)
+        if entries is None:
+            SOURCE_REPORT.append(f"{name}: failed")
+            continue
+        batch = []
+        for entry in entries:
+            title = entry.get("title", "").strip()
+            key = re.sub(r"\W+", "", title.split(" - ")[0].lower())
+            if topic and name != "Google News" and not all(w in title.lower() for w in topic):
+                continue
+            if key and key not in seen:
+                seen.add(key)
+                outlet = entry.get("source", {}).get("title", name)
+                batch.append(f"- {title} ({outlet})")
+        SOURCE_REPORT.append(f"{name}: {len(batch)}")
+        batches.append(batch)
+    # take turns between sources so no single outlet dominates
+    headlines = [b[n] for n in range(15) for b in batches if n < len(b)][:60]
     if not headlines:
-        raise RuntimeError("No headlines fetched; stopping so no story gets invented.")
+        raise RuntimeError("No news from the last 24 hours. " + ", ".join(SOURCE_REPORT))
     return "\n".join(headlines)
 
 def load_history():
@@ -65,7 +161,7 @@ ALREADY COVERED (do NOT pick these stories again):
 {posted}
 
 TASK:
-1. Pick the single most impactful story. Use ONLY facts stated in the headlines. Never add figures, quotes, causes or names that are not there.
+1. Pick the single most impactful story, strongly preferring one that at least two different outlets report. Use ONLY facts stated in the headlines. Never add figures, quotes, causes or names that are not there.
 First draft five different hooks privately and keep only the strongest. The opening sentence must be under 10 words, state the most surprising fact or stake from the headlines, and make a viewer need the next line. No "In a surprising move", "Big news" or other filler. Every sentence adds something new; keep the viewer asking what happens next.
 2. Write a 45-to-55 second narration (115-135 words) in a calm, cinematic documentary voice: a sharp hook, short sentences, why it matters, a closing question.
 3. Split it into 6 to 8 scenes. Give each a "type":
@@ -328,7 +424,7 @@ def main():
     build_video(story)
     send_to_telegram(story)
     try:
-        send_message(f"Voice: {', '.join(render.VOICE_USED)}\nScene report:\n" + "\n".join(REPORT[-25:] + render.VOICE_ERRORS))
+        send_message(f"Voice: {', '.join(render.VOICE_USED)}\nScene report:\n" + "\n".join(REPORT + render.VOICE_ERRORS + ["News from last 24h: " + ", ".join(SOURCE_REPORT)]))
     except Exception as e:
         print(f"Could not send report: {type(e).__name__}")
     history = load_history()
