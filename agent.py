@@ -1,24 +1,18 @@
+import base64
 import io
 import os
 import json
 import re
 import time
-import asyncio
 import urllib.parse
 import requests
 import feedparser
-import edge_tts
 from google import genai
-import numpy as np
+import render
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 Image.ANTIALIAS = Image.Resampling.LANCZOS
 
-from moviepy.editor import (
-    ImageClip,
-    AudioFileClip,
-    CompositeVideoClip,
-)
 
 GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
 TG_TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
@@ -71,30 +65,18 @@ ALREADY COVERED (do NOT pick these stories again):
 {posted}
 
 TASK:
-1. Pick the single most impactful breaking story from the list above. Cross-check details across multiple headlines so ONLY verified facts are used.
-2. Write a 45-to-55 second vertical video script (approx. 115-135 words).
-   - Start with a sharp 3-second hook that creates instant curiosity or urgency.
-   - Use short, punchy, spoken sentences. Explain WHY this matters to everyday people.
-   - End with a thought-provoking question to spark comments.
-3. Break the script into 5 to 7 visual scenes. For each scene, provide:
-   - "narration": exact spoken words for that segment
-   - "search_query": 2-3 simple keywords for real Wikimedia news/landmark/person photos (e.g., "Lagos skyline", "Central Bank of Nigeria", "crude oil refinery")
-   - "caricature_prompt": a vivid editorial cartoon / satirical caricature illustration prompt describing the scene if a real photo is unavailable.
-4. Generate a click-worthy title (max 60 chars), 4-to-5 word punchy thumbnail text, and 6 viral hashtags.
+1. Pick the single most impactful story. Use ONLY facts stated in the headlines. Never add figures, quotes, causes or names that are not there.
+2. Write a 45-to-55 second narration (115-135 words) in a calm, cinematic documentary voice: a sharp hook, short sentences, why it matters, a closing question.
+3. Split it into 6 to 8 scenes. Give each a "type":
+   - "title": big headline text (use for the first and last scene)
+   - "map": only if real places are central; "places" lists 1-3 city or country names in plain English
+   - "number": only for a figure written in the headlines; "number" is the digits as written, "unit" says what it counts
+   - "photo": people, buildings, objects, events
+   Use at least two photo scenes, and a map whenever a place is named.
+4. Every scene needs "narration", "headline" (max 6 words), "highlight" (one word from the headline), "search_query" (2-3 words for Wikimedia Commons) and "image_prompt" (a moody cinematic illustration with no real, identifiable people and no text).
+5. Add "title" (max 60 chars), "thumbnail_text" (4-5 words) and 6 "hashtags".
 
-Return ONLY valid JSON in this exact format:
-{{
-  "title": "...",
-  "thumbnail_text": "...",
-  "hashtags": "#news #breaking ...",
-  "scenes": [
-    {{
-      "narration": "...",
-      "search_query": "...",
-      "caricature_prompt": "..."
-    }}
-  ]
-}}
+Return ONLY JSON: {{"title": "...", "thumbnail_text": "...", "hashtags": "...", "scenes": [{{"type": "...", "narration": "...", "headline": "...", "highlight": "...", "places": [], "number": "", "unit": "", "search_query": "...", "image_prompt": "..."}}]}}
 """
     last_err = None
     for attempt in range(3):
@@ -105,48 +87,37 @@ Return ONLY valid JSON in this exact format:
                     contents=prompt,
                     config={"response_mime_type": "application/json"},
                 )
-                return check_story(json.loads(response.text))
+                return check_story(json.loads(response.text), headlines)
             except Exception as e:
                 last_err = e
                 print(f"{model_name} failed: {str(e)[:150]}")
         time.sleep(20 * (attempt + 1))
     raise last_err
 
-def check_story(story):
+def check_story(story, headlines):
     scenes = [s for s in story["scenes"] if str(s.get("narration", "")).strip()]
     if len(scenes) < 3:
         raise ValueError("Story has fewer than 3 usable scenes")
-    for s in scenes:
-        s.setdefault("search_query", "Nigeria")
-        s.setdefault("caricature_prompt", s["narration"])
+    known = set(re.findall(r"\d+(?:\.\d+)?", headlines.replace(",", "")))
+    for i, sc in enumerate(scenes):
+        sc["index"] = i
+        sc["narration"] = str(sc["narration"])
+        for key, default in (("type", "photo"), ("headline", ""), ("highlight", ""), ("number", ""),
+                             ("unit", ""), ("search_query", "Nigeria"), ("image_prompt", "city at night")):
+            sc[key] = str(sc.get(key) or default)
+        # a figure is shown only if the headlines contain it
+        if sc["type"] == "number" and sc["number"].replace(",", "") not in known:
+            sc["type"] = "photo"
+        if sc["type"] == "map":
+            found = [(n, render.locate(str(n))) for n in (sc.get("places") or [])[:3]]
+            sc["places"] = [(str(n), hit) for n, hit in found if hit]
+            if not sc["places"]:
+                sc["type"] = "photo"
     story["scenes"] = scenes
     story.setdefault("title", "News update")
     story.setdefault("thumbnail_text", story["title"])
     story.setdefault("hashtags", "#news")
     return story
-
-async def make_voiceover(text, out_path):
-    """Save the audio and return (word, start, end) timings from the voice itself."""
-    communicate = edge_tts.Communicate(text, VOICE, rate="+6%", boundary="WordBoundary")
-    words = []
-    with open(out_path, "wb") as f:
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                f.write(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
-                start = chunk["offset"] / 1e7
-                words.append((chunk["text"], start, start + chunk["duration"] / 1e7))
-    return words
-
-def voiceover_with_retry(text, out_path):
-    for attempt in range(3):
-        try:
-            return asyncio.run(make_voiceover(text, out_path))
-        except Exception as e:
-            print(f"Voiceover attempt {attempt + 1} failed: {e}")
-            if attempt == 2:
-                raise
-            time.sleep(10)
 
 CREDITS = []
 used_urls = set()
@@ -198,48 +169,38 @@ def wikimedia_photo(query, path):
             return True
     return False
 
-def ai_image(prompt, path, seed):
-    styled = (
-        "Editorial political cartoon illustration, bold ink lines, vibrant news "
-        f"magazine style, vertical 9:16, no text: {prompt}"
-    )[:600]
-    quoted = urllib.parse.quote(styled, safe="")
-    query = f"?width=1080&height=1920&seed={seed}"
-    if POLLINATIONS_KEY:
-        url = "https://" + f"gen.pollinations.ai/image/{quoted}{query}"
-        headers = {**HEADERS, "Authorization": f"Bearer {POLLINATIONS_KEY}"}
-    else:
-        url = "https://" + f"image.pollinations.ai/prompt/{quoted}{query}&nologo=true"
-        headers = HEADERS
-    for attempt in range(2):
-        if save_image(url, path, 90, headers):
-            return True
-        time.sleep(16)
-    return False
+def ai_image(prompt, path):
+    account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    if not (account and token):
+        return False
+    try:
+        res = requests.post(
+            "https://" + f"api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/black-forest-labs/flux-1-schnell",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"prompt": f"dark cinematic documentary illustration, dramatic light, no text: {prompt}"[:900], "steps": 4},
+            timeout=90,
+        )
+        res.raise_for_status()
+        raw = base64.b64decode(res.json()["result"]["image"])
+        Image.open(io.BytesIO(raw)).convert("RGB").save(path, "JPEG", quality=92)
+        return True
+    except Exception as e:
+        print(f"AI image failed: {type(e).__name__}")
+        return False
 
-def make_plain_background(path):
-    gradient = Image.linear_gradient("L").resize((W, H))
-    top = Image.new("RGB", (W, H), (12, 18, 38))
-    bottom = Image.new("RGB", (W, H), (90, 20, 35))
-    Image.composite(bottom, top, gradient).save(path, "JPEG", quality=92)
-
-def fetch_visual(query, caricature_prompt, index):
-    path = f"scene_{index}.jpg"
-    # exact search, then broader ones
-    words = query.split()
-    for q in dict.fromkeys([query, " ".join(words[:2]), words[0] if words else "Nigeria"]):
-        if wikimedia_photo(q, path):
-            good_images.append(path)
-            return path
-    if ai_image(caricature_prompt, path, index + 42):
-        good_images.append(path)
+def add_visual(sc):
+    path = f"scene_{sc['index']}.jpg"
+    words = sc["search_query"].split()
+    sc["ai"] = False
+    found = any(wikimedia_photo(q, path) for q in dict.fromkeys([sc["search_query"], " ".join(words[:2])]))
+    if not found:
+        found = sc["ai"] = ai_image(sc["image_prompt"], path)
+    if found:
+        sc["image"] = render.grade(path)
         return path
-    if good_images:
-        print(f"Scene {index}: reusing an earlier picture")
-        return good_images[index % len(good_images)]
-    print(f"Scene {index}: using plain background")
-    make_plain_background(path)
-    return path
+    sc["type"] = "title"
+    return None
 
 def create_thumbnail(bg_image_path, thumb_text, out_path="thumbnail.jpg"):
     img = Image.open(bg_image_path).convert("RGB").resize((W, H))
@@ -275,59 +236,15 @@ def create_thumbnail(bg_image_path, thumb_text, out_path="thumbnail.jpg"):
         y += 140
     img.save(out_path, quality=92)
 
-def caption_image(text):
-    """Draw one caption word with Pillow (no ImageMagick needed)."""
-    size = 88
-    font = ImageFont.truetype(FONT_PATH, size)
-    while size > 40 and font.getlength(text) > W - 100:
-        size -= 4
-        font = ImageFont.truetype(FONT_PATH, size)
-    img = Image.new("RGBA", (W, 160), (0, 0, 0, 0))
-    ImageDraw.Draw(img).text((W / 2, 80), text, font=font, anchor="mm",
-                             fill=(255, 230, 0), stroke_width=6, stroke_fill="black")
-    return np.array(img)
-
-def crop_to_frame(path, out_path):
-    raw = Image.open(path).convert("RGB")
-    ImageOps.fit(raw, (W, H), Image.Resampling.LANCZOS).save(out_path, quality=92)
-
 def build_video(story):
-    scenes = story["scenes"]
-    words = voiceover_with_retry(" ".join(s["narration"] for s in scenes), "voice.mp3")
-    audio = AudioFileClip("voice.mp3")
-    total = audio.duration
-    chars = sum(len(s["narration"]) for s in scenes)
-    clips, start, thumb_source = [], 0.0, None
-    for idx, scene in enumerate(scenes):
-        dur = len(scene["narration"]) / chars * total
-        path = fetch_visual(scene["search_query"], scene["caricature_prompt"], idx)
-        thumb_source = thumb_source or path
-        cropped = f"cropped_{idx}.jpg"
-        crop_to_frame(path, cropped)
-        clips.append(
-            ImageClip(cropped)
-            .set_start(start)
-            .set_duration(dur)
-            .resize(lambda t, d=dur: 1 + 0.08 * t / d)
-            .set_position("center")
-        )
-        start += dur
-    for i, (word, begin, end) in enumerate(words):
-        # hold each word until the next begins, so captions never overlap
-        if i + 1 < len(words):
-            end = min(max(end, begin + 0.15), words[i + 1][1])
-        clips.append(
-            ImageClip(caption_image(word.upper()))
-            .set_start(begin)
-            .set_duration(max(0.05, min(end, total) - begin))
-            .set_position(("center", int(H * 0.70)))
-        )
-    final = CompositeVideoClip(clips, size=(W, H)).set_duration(total).set_audio(audio)
-    # the bitrate keeps a one-minute video well under Telegram's 50 MB bot limit
-    final.write_videofile("final_news.mp4", fps=24, codec="libx264", audio_codec="aac",
-                          bitrate="3500k", threads=4, ffmpeg_params=["-pix_fmt", "yuv420p"],
-                          logger=None)
-    create_thumbnail(thumb_source, story["thumbnail_text"], "thumbnail.jpg")
+    render.load_maps()
+    pictures = [add_visual(sc) for sc in story["scenes"] if sc["type"] == "photo"]
+    render.render(story["scenes"])
+    thumb = next((p for p in pictures if p), None)
+    if not thumb:
+        thumb = "thumb_bg.jpg"
+        Image.new("RGB", (W, H), render.BG).save(thumb)
+    create_thumbnail(thumb, story["thumbnail_text"], "thumbnail.jpg")
 
 def check_telegram(res):
     # no raise_for_status(): its message would include the bot token
