@@ -66,6 +66,7 @@ ALREADY COVERED (do NOT pick these stories again):
 
 TASK:
 1. Pick the single most impactful story. Use ONLY facts stated in the headlines. Never add figures, quotes, causes or names that are not there.
+First draft five different hooks privately and keep only the strongest. The opening sentence must be under 10 words, state the most surprising fact or stake from the headlines, and make a viewer need the next line. No "In a surprising move", "Big news" or other filler. Every sentence adds something new; keep the viewer asking what happens next.
 2. Write a 45-to-55 second narration (115-135 words) in a calm, cinematic documentary voice: a sharp hook, short sentences, why it matters, a closing question.
 3. Split it into 6 to 8 scenes. Give each a "type":
    - "title": big headline text (use for the first and last scene)
@@ -73,14 +74,14 @@ TASK:
    - "number": only for a figure written in the headlines; "number" is the digits as written, "unit" says what it counts
    - "photo": people, buildings, objects, events
    Use at least two photo scenes, and a map whenever a place is named.
-4. Every scene needs "narration", "headline" (max 6 words), "highlight" (one word from the headline), "search_query" (2-3 words for Wikimedia Commons) and "image_prompt" (a simple cartoon scene showing the idea with generic characters doing something, never a real or named person, no text).
+4. Every scene needs "narration", "headline" (max 6 words), "highlight" (one word from the headline), "search_query" (2-3 words for Wikimedia Commons) "image_prompts" (3 different shots: wide, close-up, detail) and "image_prompt" (a simple cartoon scene showing the idea with generic characters doing something, never a real or named person, no text).
 5. Add "title" (max 60 chars), "thumbnail_text" (4-5 words) and 6 "hashtags".
 
-Return ONLY JSON: {{"title": "...", "thumbnail_text": "...", "hashtags": "...", "scenes": [{{"type": "...", "narration": "...", "headline": "...", "highlight": "...", "places": [], "number": "", "unit": "", "search_query": "...", "image_prompt": "..."}}]}}
+Return ONLY JSON: {{"title": "...", "thumbnail_text": "...", "hashtags": "...", "scenes": [{{"type": "...", "narration": "...", "headline": "...", "highlight": "...", "places": [], "number": "", "unit": "", "search_query": "...", "image_prompt": "...", "image_prompts": ["...", "...", "..."]}}]}}
 """
     last_err = None
     for attempt in range(3):
-        for model_name in ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash"]:
+        for model_name in ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]:
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -231,6 +232,20 @@ def add_visual(sc):
         return None
     good_images.append(path)
     sc["image"] = render.grade(path)
+    # a new picture about every 3 seconds (roughly 7 spoken words)
+    wanted = min(3, max(1, round(len(sc["narration"].split()) / 7)))
+    extra = sc.get("image_prompts") or []
+    sc["shots"] = [sc["image"]]
+    for k in range(1, wanted):
+        prompt = extra[k] if k < len(extra) else f"{sc['image_prompt']}, {('close-up', 'detail of hands and objects')[k - 1]}"
+        shot = f"scene_{sc['index']}_{k}.jpg"
+        if ai_image(str(prompt), shot):
+            sc["shots"].append(render.grade(shot))
+            sc["ai"] = True
+    # if a picture could not be made, reframe the first one so the shot still changes
+    while len(sc["shots"]) < wanted:
+        w, h = sc["image"].size
+        sc["shots"].append(sc["image"].crop((w//8, h//8, w*7//8, h*7//8)).resize((w, h)))
     sc["raw"] = Image.open(path).convert("RGB")
     return path
 
@@ -313,7 +328,7 @@ def main():
     build_video(story)
     send_to_telegram(story)
     try:
-        send_message(f"Voice: {', '.join(render.VOICE_USED)}\nScene report:\n" + "\n".join(REPORT[-25:]))
+        send_message(f"Voice: {', '.join(render.VOICE_USED)}\nScene report:\n" + "\n".join(REPORT[-25:] + render.VOICE_ERRORS))
     except Exception as e:
         print(f"Could not send report: {type(e).__name__}")
     history = load_history()
