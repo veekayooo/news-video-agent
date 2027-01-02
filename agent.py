@@ -189,18 +189,50 @@ def ai_image(prompt, path):
         print(f"AI image failed: {type(e).__name__}")
         return False
 
+REPORT = []
+
+def openverse_photo(query, path):
+    """Second free source: openly licensed photos, no key needed."""
+    try:
+        res = requests.get("https://" + "api.openverse.org/v1/images/", headers=HEADERS, timeout=20,
+                           params={"q": query, "license_type": "commercial", "page_size": 8})
+        res.raise_for_status()
+        results = res.json().get("results", [])
+    except Exception as e:
+        REPORT.append(f"Openverse: {str(e)[:80]}")
+        return False
+    for item in results:
+        url = item.get("url")
+        if url and url not in used_urls and save_image(url, path, 25):
+            used_urls.add(url)
+            CREDITS.append(f"{item.get('creator') or 'Unknown'}, CC {item.get('license')}: {item.get('foreign_landing_url')}")
+            return True
+    return False
+
 def add_visual(sc):
     path = f"scene_{sc['index']}.jpg"
     words = sc["search_query"].split()
+    queries = list(dict.fromkeys([sc["search_query"], " ".join(words[:2]), words[0] if words else "Nigeria"]))
     sc["ai"] = False
-    found = any(wikimedia_photo(q, path) for q in dict.fromkeys([sc["search_query"], " ".join(words[:2])]))
-    if not found:
-        found = sc["ai"] = ai_image(sc["image_prompt"], path)
-    if found:
-        sc["image"] = render.grade(path)
-        return path
-    sc["type"] = "title"
-    return None
+    source = None
+    if any(wikimedia_photo(q, path) for q in queries):
+        source = "Wikimedia"
+    elif any(openverse_photo(q, path) for q in queries):
+        source = "Openverse"
+    elif ai_image(sc["image_prompt"], path):
+        source, sc["ai"] = "AI", True
+    elif good_images:
+        previous = good_images[-1]
+        path, source = previous, "reused"
+    REPORT.append(f"{sc['index'] + 1}. {sc['type']} '{sc['search_query']}': {source or 'NO PICTURE'}")
+    if not source:
+        if sc["type"] == "photo":
+            sc["type"] = "title"
+        return None
+    good_images.append(path)
+    sc["image"] = render.grade(path)
+    sc["raw"] = Image.open(path).convert("RGB")
+    return path
 
 def create_thumbnail(bg_image_path, thumb_text, out_path="thumbnail.jpg"):
     img = Image.open(bg_image_path).convert("RGB").resize((W, H))
@@ -238,7 +270,7 @@ def create_thumbnail(bg_image_path, thumb_text, out_path="thumbnail.jpg"):
 
 def build_video(story):
     render.load_maps()
-    pictures = [add_visual(sc) for sc in story["scenes"] if sc["type"] == "photo"]
+    pictures = [add_visual(sc) for sc in story["scenes"] if sc["type"] != "map"]
     render.render(story["scenes"])
     thumb = next((p for p in pictures if p), None)
     if not thumb:
@@ -280,6 +312,10 @@ def main():
     story = generate_story_package(get_verified_news())
     build_video(story)
     send_to_telegram(story)
+    try:
+        send_message("Scene report:\n" + "\n".join(REPORT[-25:]))
+    except Exception as e:
+        print(f"Could not send report: {type(e).__name__}")
     history = load_history()
     with open(HISTORY_FILE, "w") as f:
         json.dump(history + [story["title"]], f)
