@@ -1,5 +1,5 @@
 """Dark, cinematic documentary renderer: maps, moving photos, number cards, titles."""
-import json, math, os, subprocess, urllib.request
+import base64, io, json, math, os, subprocess, urllib.request
 import numpy as np, soundfile as sf
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from kokoro_onnx import Kokoro
@@ -182,25 +182,36 @@ SR = 24000
 VOICE_USED = []
 VOICE_ERRORS = []
 
+STYLE = "Confident, warm news presenter. Natural conversational pace, clear emphasis, short pauses."
+
 def gemini_voice(text):
     from google import genai
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    ask = ("Read this as a warm, natural documentary narrator, at a steady conversational pace "
-           "with short, natural pauses:\n" + text)
-    for model in ("gemini-3.8-flash-tts", "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"):
+    for model in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"):
         try:
-            res = client.models.generate_content(model=model, contents=ask, config={
-                "response_modalities": ["AUDIO"],
-                "speech_config": {"voice_config": {"prebuilt_voice_config": {"voice_name": "Charon"}}}})
-            raw = res.candidates[0].content.parts[0].inline_data.data
+            # 3.8 reads the text word for word, so the delivery style travels separately
+            part = {"type": "text", "text": text}
+            if "3.8" in model:
+                part["annotations"] = [{"type": "speech_metadata", "style": STYLE}]
+            res = client.interactions.create(
+                model=model,
+                input=[{"type": "user_input", "content": [part]}],
+                response_format={"type": "audio"},
+                generation_config={"speech_config": [{"voice": "Charon"}]},
+            )
+            raw = base64.b64decode(res.output_audio.data)
             if raw[:4] == b"RIFF":
-                raw = raw[44:]
-            audio = np.frombuffer(raw[:len(raw)//2*2], np.int16).astype(np.float32) / 32768
+                audio, sr = sf.read(io.BytesIO(raw), dtype="float32")
+            else:
+                sr = SR
+                audio = np.frombuffer(raw[:len(raw)//2*2], np.int16).astype(np.float32) / 32768
+            if sr != SR:
+                audio = np.interp(np.arange(0, len(audio), sr / SR), np.arange(len(audio)), audio)
             if len(audio) <= SR * 5:
                 VOICE_ERRORS.append(f"{model}: audio too short")
-            else:
-                VOICE_USED.append(model)
-                return audio
+                continue
+            VOICE_USED.append(model)
+            return audio
         except Exception as e:
             print(f"{model} failed: {str(e)[:150]}")
             VOICE_ERRORS.append(f"{model}: {str(e)[:180]}")
