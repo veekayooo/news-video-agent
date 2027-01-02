@@ -1,14 +1,25 @@
 """Dark, cinematic documentary renderer: maps, moving photos, number cards, titles."""
-import json, math, subprocess
+import json, math, os, subprocess, urllib.request
 import numpy as np, soundfile as sf
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from kokoro_onnx import Kokoro
 
 W, H, FPS = 1080, 1920, 24
-BG, LAND, LINE, AMBER, RED, WHITE = (7,10,18), (24,30,44), (70,82,105), (255,184,28), (230,57,70), (242,240,234)
+BG, LAND, LINE, AMBER, RED, WHITE = (10,10,10), (30,30,30), (85,85,80), (226,214,90), (226,214,90), (242,240,234)
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
-def F(size): return ImageFont.truetype(FONT, size)
+CINZEL = "Cinzel.ttf"
+
+def F(size):
+    if not os.path.exists(CINZEL):
+        try:
+            urllib.request.urlretrieve("https://raw.githubusercontent.com/google/fonts/main/ofl/cinzel/Cinzel%5Bwght%5D.ttf", CINZEL)
+        except Exception as e:
+            print(f"Font download failed: {e}")
+            return ImageFont.truetype(FONT, size)
+    font = ImageFont.truetype(CINZEL, size)
+    font.set_variation_by_axes([800])
+    return font
 def ease(p): p = min(max(p, 0), 1); return p * p * (3 - 2 * p)
 
 def data(name): 
@@ -57,9 +68,29 @@ def title(d, text, highlight, y, u):
             fit_text(d, y + i*140 + (1-a)*70, line, 104, AMBER if hit else WHITE)
 
 def grade(path):
-    """Darken and desaturate a photo for a consistent film look."""
+    """Black-and-white film look that keeps only the warm yellow accents."""
     im = ImageOps.fit(Image.open(path).convert("RGB"), (W, H), Image.Resampling.LANCZOS)
-    return ImageEnhance.Brightness(ImageEnhance.Color(im).enhance(.6)).enhance(.65)
+    hsv = np.asarray(im.convert("HSV"))
+    keep = (hsv[:, :, 0] > 25) & (hsv[:, :, 0] < 55) & (hsv[:, :, 1] > 90)
+    grey = np.asarray(ImageOps.grayscale(im).convert("RGB"), np.float32) * .85
+    out = np.where(keep[:, :, None], np.asarray(im, np.float32), grey)
+    return Image.fromarray(out.astype(np.uint8))
+
+def illustrated(sc, u, dur):
+    """Slow push in or pull out, with a quick settle on each cut and drifting dust."""
+    p = u / dur
+    k = 1.04 + .12 * (p if sc["index"] % 2 == 0 else 1 - p) + .07 * (1 - ease(u * 4))
+    cw, ch = W / k, H / k
+    x = (W - cw) * (.5 + .3 * (p - .5) * (1 if sc["index"] % 4 < 2 else -1))
+    y = (H - ch) * .45
+    im = sc["image"].resize((W, H), Image.Resampling.BILINEAR, box=(x, y, x+cw, y+ch))
+    d = ImageDraw.Draw(im)
+    for n in range(28):
+        px = (n * 397 + u * (12 + n % 5 * 6)) % W
+        py = (n * 683 - u * (25 + n % 7 * 5)) % H
+        d.ellipse((px, py, px + 3 + n % 3, py + 3 + n % 3), fill=(215, 205, 150))
+    if sc["ai"]: d.text((40, 60), "AI ILLUSTRATION", font=F(28), fill=WHITE, stroke_width=3, stroke_fill="black")
+    return im
 
 def photo_frame(sc, u, dur):
     k = 1 + .14 * u / dur
@@ -151,40 +182,75 @@ def backdrop(sc, u):
     im = sc["image"].resize((W, H), Image.Resampling.BILINEAR, box=((W-W/k)/2, (H-H/k)/2, (W+W/k)/2, (H+H/k)/2))
     return ImageEnhance.Brightness(im).enhance(.5)
 
+SR = 24000
+VOICE_USED = []
+
+def gemini_voice(text):
+    from google import genai
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    ask = ("Read this as a warm, natural documentary narrator, at a steady conversational pace "
+           "with short, natural pauses:\n" + text)
+    for model in ("gemini-3.8-flash-tts", "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"):
+        try:
+            res = client.models.generate_content(model=model, contents=ask, config={
+                "response_modalities": ["AUDIO"],
+                "speech_config": {"voice_config": {"prebuilt_voice_config": {"voice_name": "Charon"}}}})
+            raw = res.candidates[0].content.parts[0].inline_data.data
+            if raw[:4] == b"RIFF":
+                raw = raw[44:]
+            audio = np.frombuffer(raw[:len(raw)//2*2], np.int16).astype(np.float32) / 32768
+            if len(audio) > SR * 5:
+                VOICE_USED.append(model)
+                return audio
+        except Exception as e:
+            print(f"{model} failed: {str(e)[:150]}")
+    return None
+
 def synth(scenes):
-    kokoro = Kokoro("assets/kokoro.onnx", "assets/voices.bin")
-    parts, t = [], 0.0
-    for sc in scenes:
-        audio, sr = kokoro.create(sc["narration"], voice="am_michael", speed=1.02, lang="en-us")
-        audio = np.concatenate([audio, np.zeros(int(sr * .35))])
-        sc["start"], sc["dur"] = t, len(audio) / sr
-        t += sc["dur"]; parts.append(audio)
-    voice = np.concatenate(parts)
-    x = np.arange(len(voice)) / sr
-    # dark drone, slow heartbeat and transition whooshes, generated here (no licences)
-    swell = .75 + .25 * np.sin(2*np.pi*x/8)
-    bed = sum(np.sin(2*np.pi*f*x) for f in (55, 82.4, 110.3, 130.8)) / 4 * .11 * swell
-    beat = x % 1.2
-    bed += np.sin(2*np.pi*48*x) * np.exp(-beat*9) * .13
-    rng = np.random.default_rng(1)
-    for sc in scenes[1:]:
-        m = int(.6*sr); i = max(0, int(sc["start"]*sr) - m//2)
-        noise = np.convolve(rng.standard_normal(m), np.ones(20)/20, "same")
-        bed[i:i+m] += (noise * np.sin(np.linspace(0, np.pi, m))**3 * .35)[:len(bed[i:i+m])]
+    text = " ".join(sc["narration"].strip() for sc in scenes)
+    audio = gemini_voice(text)
+    if audio is None:
+        audio, sr = Kokoro("assets/kokoro.onnx", "assets/voices.bin").create(text, voice="am_michael", speed=1.0, lang="en-us")
+        VOICE_USED.append("Kokoro (backup)")
+    total = len(audio) / SR
+    # one take: place each cut at the quietest moment near where the sentence should end
+    hop = SR // 50
+    loud = np.array([np.abs(audio[i:i+hop]).mean() for i in range(0, len(audio), hop)])
+    chars = np.cumsum([len(sc["narration"]) for sc in scenes])
+    cuts = [0.0]
+    for c in chars[:-1]:
+        guess = int(c / chars[-1] * len(loud))
+        lo, hi = max(0, guess - 60), min(len(loud), guess + 60)
+        best = lo + int(np.argmin(loud[lo:hi] + np.abs(np.arange(lo, hi) - guess) * .0002))
+        cuts.append(max(cuts[-1] + .5, best / 50))
+    cuts.append(total + .5)
+    for sc, a, b in zip(scenes, cuts, cuts[1:]):
+        sc["start"], sc["dur"] = a, b - a
+    audio = np.concatenate([audio, np.zeros(int(SR * .5))])
+    x = np.arange(len(audio)) / SR
+    bed = sum(np.sin(2*np.pi*f*x) for f in (110, 130.8, 164.8)) / 3 * .045 * (.7 + .3*np.sin(2*np.pi*x/9))
+    for i in range(int(x[-1] / 2)):  # soft piano-like notes
+        s, m = i * 2 * SR, int(1.8 * SR)
+        f = (440, 523.3, 392, 329.6)[i % 4]
+        t = np.arange(len(bed[s:s+m])) / SR
+        bed[s:s+m] += np.sin(2*np.pi*f*t) * np.exp(-t*3) * .035
     bed *= np.clip(x, 0, 1) * np.clip(x[-1] - x, 0, 1)
-    sf.write("mix.wav", np.clip(voice + bed, -1, 1), sr)
-    return t
+    sf.write("mix.wav", np.clip(audio + bed, -1, 1), SR)
+    return len(audio) / SR
 
 def captions(d, sc, u):
-    words = sc["narration"].split()
-    cum = np.cumsum([len(w) + 2 for w in words])
-    idx = min(int(np.searchsorted(cum, u / max(sc["dur"] - .35, .1) * cum[-1])), len(words) - 1)
-    group = words[idx//3*3 : idx//3*3 + 3]
-    size = 60
-    while size > 30 and F(size).getlength(" ".join(group)) > W - 100: size -= 4
-    x = (W - F(size).getlength(" ".join(group))) / 2
-    for j, word in enumerate(group):
-        d.text((x, 1640), word, font=F(size), fill=AMBER if idx//3*3 + j == idx else WHITE, stroke_width=6, stroke_fill="black")
+    """Short centred phrases in serif capitals, with one word in yellow."""
+    words = sc["narration"].upper().split()
+    groups = [words[i:i+4] for i in range(0, len(words), 4)]
+    cum = np.cumsum([sum(len(w) + 1 for w in g) for g in groups])
+    g = groups[min(int(np.searchsorted(cum, u / max(sc["dur"] - .2, .1) * cum[-1])), len(groups) - 1)]
+    key = max(g, key=len)
+    size = 58
+    while size > 30 and F(size).getlength(" ".join(g)) > W - 100: size -= 3
+    x = (W - F(size).getlength(" ".join(g))) / 2
+    y = 1260 if sc["type"] in ("photo", "title") else 1620
+    for word in g:
+        d.text((x, y), word, font=F(size), fill=AMBER if word == key else WHITE, stroke_width=5, stroke_fill=(0, 0, 0))
         x += F(size).getlength(word + " ")
 
 def render(scenes, out="final_news.mp4"):
@@ -201,9 +267,10 @@ def render(scenes, out="final_news.mp4"):
         t = n / FPS
         while i < len(scenes) - 1 and t >= scenes[i]["start"] + scenes[i]["dur"]: i += 1
         sc = scenes[i]; u = t - sc["start"]
-        draw = {"photo": photo_frame, "map": map_frame}.get(sc["type"], card_frame)
-        if sc["type"] == "photo" and sc["index"] % 2 == 0:
-            draw = lambda sc, u, dur: collage(sc, u)
+        if "image" in sc and sc["type"] in ("photo", "title"):
+            draw = illustrated
+        else:
+            draw = map_frame if sc["type"] == "map" else card_frame
         a = np.asarray(draw(sc, u, sc["dur"]), np.float32) * vignette + np.roll(grain, n*131, 0)
         im = Image.fromarray(np.clip(a * min(1, .25 + u*5), 0, 255).astype(np.uint8))
         captions(ImageDraw.Draw(im), sc, u)
