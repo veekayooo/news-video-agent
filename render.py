@@ -186,7 +186,7 @@ STYLE = "Confident, warm news presenter. Natural conversational pace, clear emph
 
 def gemini_voice(text):
     from google import genai
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options={"api_version": "v1beta"})
     for model in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"):
         try:
             # 3.8 reads the text word for word, so the delivery style travels separately
@@ -237,7 +237,13 @@ def synth(scenes):
     cuts.append(total + .5)
     for sc, a, b in zip(scenes, cuts, cuts[1:]):
         sc["start"], sc["dur"] = a, b - a
-    audio = np.concatenate([audio, np.zeros(int(SR * .5))])
+    # a short breath before the first word, so players do not clip it
+    lead = .6
+    scenes[0]["lead"] = lead
+    scenes[0]["dur"] += lead
+    for sc in scenes[1:]:
+        sc["start"] += lead
+    audio = np.concatenate([np.zeros(int(SR * lead)), audio, np.zeros(int(SR * .5))])
     x = np.arange(len(audio)) / SR
     bed = sum(np.sin(2*np.pi*f*x) for f in (110, 130.8, 164.8)) / 3 * .045 * (.7 + .3*np.sin(2*np.pi*x/9))
     for i in range(int(x[-1] / 2)):  # soft piano-like notes
@@ -251,10 +257,14 @@ def synth(scenes):
 
 def captions(d, sc, u):
     """Short centred phrases in serif capitals, with one word in yellow."""
+    lead = sc.get("lead", 0)
+    if u < lead:
+        return
+    u -= lead
     words = sc["narration"].upper().split()
     groups = [words[i:i+4] for i in range(0, len(words), 4)]
     cum = np.cumsum([sum(len(w) + 1 for w in g) for g in groups])
-    g = groups[min(int(np.searchsorted(cum, u / max(sc["dur"] - .2, .1) * cum[-1])), len(groups) - 1)]
+    g = groups[min(int(np.searchsorted(cum, u / max(sc["dur"] - lead - .2, .1) * cum[-1])), len(groups) - 1)]
     key = max(g, key=len)
     size = 58
     while size > 30 and F(size).getlength(" ".join(g)) > W - 100: size -= 3
